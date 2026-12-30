@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/scripts/environment.sh"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+case "${1:-}" in
+    full-system|late-hp) exec "$python_bin" -P -u -m evaluation.cli "$@" ;;
+    *) exec "$python_bin" -P -u -m examples.chat "$@" ;;
+esac

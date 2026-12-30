@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moemma"
+version = "0.1.0"
+description = "Asynchronous expert routing for ExLlamaV3"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+dependencies = ["exllamav3", "torch>=2.6", "numpy>=2.1", "safetensors>=0.3.2", "triton>=3.2; platform_system != 'Windows'"]
+
+[project.optional-dependencies]
+chat = ["prompt-toolkit", "rich", "pyperclip", "transformers>=4.50", "requests"]
+bench = ["matplotlib>=3.8", "tqdm>=4.66"]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["moemma", "moemma.*"]
+exclude = ["moemma.workers.local*"]
+
+[tool.setuptools.package-data]
+moemma = ["runtime/native/*.cpp", "runtime/native/*.h", "workers/*/*.toml", "workers/vulkan/*.cpp", "workers/vulkan/*.h", "workers/vulkan/*.comp", "providers/protocol/*.c", "providers/protocol/*.h"]

@@ -1,0 +1,165 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Fixed dimensions are compiled once for each EXL3 expert layout.
+#ifndef EXPERT_RETURNS
+#define EXPERT_RETURNS 0
+#endif
+#ifndef EXPERT_PROMPT_ROWS
+#define EXPERT_PROMPT_ROWS 32
+#endif
+#ifndef EXPERT_WIDTH
+#define EXPERT_WIDTH 768
+#define EXPERT_K 10
+#define EXPERT_INNER 4096
+#define EXPERT_GATED 0
+#endif
+const uint H=EXPERT_WIDTH, K=EXPERT_K, I=EXPERT_INNER;
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint phase=0;
+layout(constant_id=1) const uint tileWords=0;
+layout(binding=0, std430) readonly buffer Model { uint data[]; };
+layout(binding=1, std430) readonly buffer Inputs { uint packet[]; };
+layout(binding=2, std430) buffer ScratchA { float a[]; };
+layout(binding=3, std430) buffer ScratchB { float b[]; };
+layout(binding=4, std430) writeonly buffer Returns { float result[]; };
+layout(push_constant) uniform Layer {
+    uint first, count, rows, upWords, downWords, upU, upV, down, downU, downV;
+    float limit;
+    uint gate, gateU, gateV, gateWords;
+};
+shared float scratch[256];
+float halfAt(uint word, uint i) { return unpackHalf2x16(word)[i&1u]; }
+float scaleAt(uint off, uint i) { return halfAt(data[off+i/2], i); }
+float rounded(float v) { return float(float16_t(v)); }
+
+float had(float v, uint i) {
+    uint bank=0;
+    for (uint step=1;step<128;step*=2) {
+        scratch[bank+i]=v;
+        barrier();
+        float other=scratch[bank+(i^step)];
+        bank^=128u;
+        v=other+((i&step)==0 ? v : -v);
+    }
+    barrier();
+    return v*0.08838834764831845;
+}
+
+// A tile is an MSB-first ring. Fetch the four consecutive 16-bit
+// windows ending at the specified symbol pair boundary.
+vec4 decode4(uint base, uint words, uint end) {
+    uint idx=(end-1)/32;
+    uint prev=idx==0 ? words-1 : idx-1;
+    uint sh=(-end)&31u;
+    uint u=data[base+idx]>>sh;
+    if (sh!=0) u |= data[base+prev]<<(32-sh);
+    uint twice=words/4, odd=(twice+1)/2;
+    uvec4 h=((uvec4(u)>>uvec4(twice+odd,twice,odd,0))&65535u)*0x83dcd12du;
+    uvec4 sum=(h&255u)+((h>>8)&255u)+((h>>16)&255u)+(h>>24);
+    vec2 constants=unpackHalf2x16(0xc9311eeeu);
+    vec4 v=(vec4(sum)+1024.0)*constants.x+constants.y;
+    return vec4(f16vec4(v));
+}
+
+vec2 partialDot(uint base, uint tile, uint stride, uint lane, uint off, uint words) {
+    uint p=base+tile*stride;
+    uint x=off+16*tile+2*(lane%4);
+    vec4 v=vec4(a[x],a[x+1],a[x+8],a[x+9]);
+    return vec2(dot(v,decode4(p,words,lane*words+words/2)),
+                dot(v,decode4(p,words,(lane+1)*words)));
+}
+
+void main() {
+    uint i=gl_LocalInvocationID.x, slot=gl_WorkGroupID.y;
+    bool separate=EXPERT_RETURNS!=0 && rows!=EXPERT_PROMPT_ROWS;
+    uint row=phase==4 && !separate ? slot : slot/K, col=gl_WorkGroupID.x;
+    uint e=packet[(H/2)*rows+2*slot]-first;
+    uint j=128*col+i;
+    if (phase==4) {
+        float total=0;
+        uint begin=separate ? slot : row*K;
+        uint end=begin+(separate ? 1 : K);
+        for (uint s=begin;s<end;s++) {
+            uint id=packet[(H/2)*rows+2*s]-first;
+            if (id<count) {
+                float w=halfAt(packet[(H/2+2*K)*rows+s/2],s);
+#if EXPERT_GATED
+                float downSum=b[s*2*max(H,I)+j];
+#else
+                uint offset=s*4096+j;
+                float downSum=b[offset]+b[offset+768]+b[offset+1536]+b[offset+2304];
+#endif
+                total+=had(downSum,i)*scaleAt(downV,id*H+j)*w;
+            }
+        }
+        result[(separate ? slot : row)*H+j]=total;
+        return;
+    }
+    if (e>=count) return;
+#if EXPERT_GATED
+    uint off=slot*2*max(H,I);
+    if (phase==0) {
+        uint dim=j%H;
+        uint scale=j<H ? upU : gateU;
+        float x=halfAt(packet[row*(H/2)+dim/2],dim);
+        a[off+j]=rounded(had(rounded(x*scaleAt(scale,e*H+dim)),i));
+    } else if (phase==2) {
+        float u=rounded(rounded(had(rounded(b[off+j]),i))*scaleAt(upV,e*I+j));
+        float g=rounded(rounded(had(rounded(b[off+I+j]),i))*scaleAt(gateV,e*I+j));
+        float act=rounded(u*g/(1.0+exp(-g)));
+        a[off+j]=rounded(had(rounded(act*scaleAt(downU,e*I+j)),i));
+    } else {
+        bool gateColumn=phase==1 && col>=I/16;
+        uint k=phase==1 ? H : I;
+        uint n=phase==1 ? I : H;
+        uint words=gateColumn ? gateWords : tileWords;
+        uint base=gateColumn ? gate : (phase==1 ? 0 : down);
+        base+=(e*(H*I/256)+col%(n/16))*words;
+        uint lane=i%32, wave=i/32;
+        vec2 dot2=vec2(0);
+        uint inputOffset=off+(gateColumn ? H : 0);
+        for (uint tile=wave;tile<k/16;tile+=4)
+            dot2+=partialDot(base,tile,(n/16)*words,lane,inputOffset,words);
+#else
+    uint off=slot*4096;
+    if (phase==0) {
+        float x=halfAt(packet[row*384+j/2],j);
+        a[off+j]=rounded(had(rounded(x*scaleAt(upU,e*768+j)),i));
+    } else if (phase==2) {
+        float u=rounded(rounded(had(rounded(b[off+j]),i))*scaleAt(upV,e*4096+j));
+        float r=limit*tanh(max(u,0.0)/limit);
+        a[off+j]=rounded(had(r*r*scaleAt(downU,e*4096+j),i));
+    } else {
+        // Four waves split K. Each lane owns four inputs and two outputs
+        // in the EXL3 16x16 tensor-core permutation.
+        uint k=phase==1 ? 768 : 4096;
+        uint n=phase==1 ? 4096 : 768;
+        uint words=tileWords;
+        uint base=(phase==1 ? 0 : down)+e*(768*4096/256)*words;
+        uint lane=i%32, wave=i/32;
+        vec2 dot2=vec2(0);
+        // Four down-projection groups share a column, each writing a
+        // separate 768-float slice of the existing 4096-float slot.
+        uint section=phase==3 ? col/48 : 0;
+        uint step=phase==3 ? 64 : 16;
+        base+=(phase==3 ? col%48 : col)*words;
+        uint stride=(n/16)*words;
+        for (uint tile=wave+section*16;tile<k/16;tile+=step) {
+            dot2+=partialDot(base,tile,stride,lane,off,words);
+            dot2+=partialDot(base,tile+4,stride,lane,off,words);
+            dot2+=partialDot(base,tile+8,stride,lane,off,words);
+            dot2+=partialDot(base,tile+12,stride,lane,off,words);
+        }
+#endif
+        scratch[i]=dot2.x;
+        scratch[128+i]=dot2.y;
+        barrier();
+        if (i<16) {
+            float sum=0;
+            for (uint w=0;w<4;w++)
+                for (uint t=0;t<4;t++)
+                    sum+=scratch[(i/8)*128+w*32+(i%8)*4+t];
+            b[off+16*col+i]=sum;
+        }
+    }
+}

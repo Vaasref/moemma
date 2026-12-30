@@ -1,0 +1,34 @@
+name = "Vulkan"
+description = "Vulkan expert worker"
+protocol = 1
+type = "module"
+entry = "./__init__.py:Backend"
+communication = ["pinned", "p2p"]
+weight_input = ["exl3"]
+weight_export = []
+
+[[supports]]
+id = "clamped"
+activation = "clamped_relu2"
+activation_params = { limit = 16.0 }
+projections = ["up", "down"]
+bias = false
+input = 768
+intermediate = 4096
+output = 768
+input_dtype = "fp16"
+output_dtype = "fp32"
+max_picks = 10
+
+[[supports]]
+id = "gated"
+k_multiple = 2
+activation = "silu"
+projections = ["gate", "up", "down"]
+bias = false
+input = { min = 128, max = 32768, multiple_of = 128 }
+intermediate = { min = 128, max = 32768, multiple_of = 128 }
+output = { min = 128, max = 32768, multiple_of = 128 }
+input_dtype = "fp16"
+output_dtype = "fp32"
+max_picks = 10

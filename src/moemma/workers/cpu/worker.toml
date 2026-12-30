@@ -1,0 +1,33 @@
+name = "CPU"
+description = "CPU expert worker"
+protocol = 1
+type = "module"
+entry = "./__init__.py:Backend"
+communication = ["pinned"]
+weight_input = ["exl3"]
+weight_export = []
+
+[[supports]]
+id = "clamped"
+activation = "clamped_relu2"
+activation_params = { limit = 16.0 }
+projections = ["up", "down"]
+bias = false
+input = 768
+intermediate = 4096
+output = 768
+input_dtype = "fp16"
+output_dtype = "fp32"
+max_picks = 10
+
+[[supports]]
+id = "gated"
+activation = "silu"
+projections = ["gate", "up", "down"]
+bias = false
+input = "*"
+intermediate = "*"
+output = "*"
+input_dtype = "fp16"
+output_dtype = "fp32"
+max_picks = 10
